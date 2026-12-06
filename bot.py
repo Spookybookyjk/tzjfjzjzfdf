@@ -16,14 +16,30 @@ logging.basicConfig(level=logging.INFO)
 # ============ КОНФИГ ============
 BOT_TOKEN = os.getenv("BOT_TOKEN", "8878696401:AAHyukEbDhGhqCZNLvMMGhQUeu_pQ8D0NLQ")
 
-REQUIRED_CHANNELS = [
+
+def parse_admin_ids() -> list[int]:
+    default_admins = [6621617827, 7326365411]
+    raw_admins = os.getenv("ADMIN_IDS", "").strip()
+    if not raw_admins:
+        return default_admins
+    parsed = []
+    for part in raw_admins.split(","):
+        part = part.strip()
+        if part.isdigit():
+            parsed.append(int(part))
+    return parsed if parsed else default_admins
+
+
+ADMIN_IDS = parse_admin_ids()
+
+BASE_REQUIRED_CHANNELS = [
     {"id": "@spookyscripts", "link": "https://t.me/spookyscripts", "name": "Spooky Scripts"},
     {"id": -1003788328996, "link": "https://t.me/+GMHDq5Fij2M5MmFh", "name": "Spooky mod"},
     {"id": -1004356916182, "link": "https://t.me/+GIrw6Qj8tkZiMzhh", "name": "OUTLOW SCRIPTS"},
-    # Рекламная редирект-ссылка — проверка подписки невозможна  
+    {"id": -1006066788883, "link": "https://t.me/spookyelitenews", "name": "Spooky Elite News"},
+    {"id": -1005624602621, "link": "https://t.me/Spookyelitechat", "name": "Spooky Elite Chat"},
+    # Рекламная редирект-ссылка — проверка подписки невозможна
 ]
-
-ADMIN_IDS = [6621617827, 7326365411]
 
 storage = MemoryStorage()
 bot = Bot(token=BOT_TOKEN)
@@ -33,6 +49,7 @@ COMMANDS_FILE = "hidden_commands.json"
 USERS_FILE = "users_stats.json"
 SETTINGS_FILE = "settings.json"
 TICKETS_FILE = "tickets.json"
+EXTRA_CHANNELS_FILE = "extra_channels.json"
 
 bot_stats = {
     "start_time": time.time(),
@@ -67,10 +84,25 @@ def save_json(filename, data):
         pass
 
 
+def normalize_channel_id(raw_id: str):
+    cleaned = raw_id.strip()
+    if cleaned.startswith("@"):
+        return cleaned
+    try:
+        return int(cleaned)
+    except ValueError:
+        return cleaned
+
+
 hidden_commands = load_json(COMMANDS_FILE, {})
 users_stats = load_json(USERS_FILE, {})
 bot_settings = load_json(SETTINGS_FILE, {"notify_clicks": True, "menu1_photo": None, "menu2_photo": None, "menu3_photo": None})
 tickets = load_json(TICKETS_FILE, {})
+extra_channels = load_json(EXTRA_CHANNELS_FILE, [])
+
+
+def get_all_channels() -> list[dict]:
+    return BASE_REQUIRED_CHANNELS + extra_channels
 
 
 # --- Состояния FSM ---
@@ -79,6 +111,12 @@ class AddCommandStates(StatesGroup):
     waiting_for_media = State()
     waiting_for_file = State()
     waiting_for_title = State()
+
+
+class AddSubscriptionStates(StatesGroup):
+    waiting_for_name = State()
+    waiting_for_chat_id = State()
+    waiting_for_link = State()
 
 
 class MailingStates(StatesGroup):
@@ -190,7 +228,7 @@ async def is_user_subscribed(user_id: int, force_check: bool = False) -> bool:
         if now - subscribed_cache[user_id] < 900:
             return True
 
-    for channel in REQUIRED_CHANNELS:
+    for channel in get_all_channels():
         if channel.get("no_check") or channel.get("id") is None:
             continue
         try:
@@ -198,7 +236,8 @@ async def is_user_subscribed(user_id: int, force_check: bool = False) -> bool:
             if member.status in ['left', 'kicked']:
                 subscribed_cache.pop(user_id, None)
                 return False
-        except:
+        except Exception as e:
+            logging.warning(f"Ошибка проверки подписки на канал {channel.get('name')} ({channel.get('id')}): {e}")
             return False
 
     subscribed_cache[user_id] = now
@@ -206,9 +245,9 @@ async def is_user_subscribed(user_id: int, force_check: bool = False) -> bool:
 
 
 def get_subscription_keyboard(include_new_sub: bool = False):
-    """include_new_sub=True — добавляет рекламную кнопку (канал 4)"""
+    """include_new_sub=True — добавляет рекламную кнопку (no_check)"""
     keyboard = []
-    for channel in REQUIRED_CHANNELS:
+    for channel in get_all_channels():
         if channel.get("no_check"):
             if not include_new_sub:
                 continue
@@ -373,7 +412,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
     # === Показ новой рекламной подписки ВСЕМ, но только 1 раз ===
     user_data = users_stats.get(str(user_id), {})
-    if not user_data.get("new_sub_shown", False):
+    if not user_data.get("new_sub_shown", False) and any(ch.get("no_check") for ch in get_all_channels()):
         await message.answer(
             "🚀 <b>Новая подписка!</b>\n\nПодпишитесь на наш новый канал:",
             reply_markup=get_subscription_keyboard(include_new_sub=True),
@@ -394,7 +433,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
     if is_admin(user_id):
         user_kb.inline_keyboard.insert(0, [InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin_panel")])
 
-    channels_text = "".join([f"• <a href='{ch['link']}'>{ch['name']}</a>\n" for ch in REQUIRED_CHANNELS if not ch.get("no_check")])
+    channels_text = "".join([f"• <a href='{ch['link']}'>{ch['name']}</a>\n" for ch in get_all_channels() if not ch.get("no_check")])
     welcome_text = f"🎮 <b>С возвращением!</b>\n\n📢 Активация скриптов через:\n{channels_text}\n⚡ Бот работает 24/7\n\n💡 Предложения в <b>Поддержку</b>!"
 
     try:
@@ -408,17 +447,13 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 
 # ==================== АДМИН ПАНЕЛЬ ====================
-@dp.message(Command("admin"))
-async def cmd_admin(message: types.Message):
-    if not is_admin(message.from_user.id):
-        return
-    total_users = len(users_stats)
-    total_commands_all = sum(u.get('total_commands', 0) for u in users_stats.values())
-    kb = InlineKeyboardMarkup(inline_keyboard=[
+def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="👤 Моя статистика", callback_data="my_stats")],
         [InlineKeyboardButton(text="📊 Статистика всех пользователей", callback_data="all_users_stats")],
         [InlineKeyboardButton(text="⚡ Проверить скорость", callback_data="check_speed")],
         [InlineKeyboardButton(text="➕ Добавить команду", callback_data="add_command")],
+        [InlineKeyboardButton(text="📢 Добавить подписку", callback_data="add_subscription")],
         [InlineKeyboardButton(text="📋 Список команд", callback_data="list_commands")],
         [InlineKeyboardButton(text="❌ Удалить команду", callback_data="delete_command")],
         [InlineKeyboardButton(text="📨 Сделать рассылку", callback_data="start_mailing")],
@@ -426,7 +461,19 @@ async def cmd_admin(message: types.Message):
         [InlineKeyboardButton(text="⚙️ Настройки", callback_data="admin_settings")],
         [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_start")]
     ])
-    await message.answer(f"⚙️ АДМИН-ПАНЕЛЬ\n\n👥 Всего пользователей: {total_users}\n🎯 Всего команд активировано: {total_commands_all}\n📁 Скрытых команд: {len(hidden_commands)}", reply_markup=kb)
+
+
+@dp.message(Command("admin"))
+async def cmd_admin(message: types.Message):
+    if not is_admin(message.from_user.id):
+        return
+    total_users = len(users_stats)
+    total_commands_all = sum(u.get('total_commands', 0) for u in users_stats.values())
+    total_subs = len([ch for ch in get_all_channels() if not ch.get("no_check")])
+    await message.answer(
+        f"⚙️ АДМИН-ПАНЕЛЬ\n\n👥 Всего пользователей: {total_users}\n🎯 Всего команд активировано: {total_commands_all}\n📁 Скрытых команд: {len(hidden_commands)}\n📢 Обязательных подписок: {total_subs}",
+        reply_markup=build_admin_panel_keyboard()
+    )
 
 
 @dp.callback_query(F.data == "admin_panel")
@@ -435,21 +482,84 @@ async def admin_panel(callback: types.CallbackQuery):
         return await callback.answer("⛔ Доступ запрещен!", show_alert=True)
     total_users = len(users_stats)
     total_commands_all = sum(u.get('total_commands', 0) for u in users_stats.values())
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👤 Моя статистика", callback_data="my_stats")],
-        [InlineKeyboardButton(text="📊 Статистика всех пользователей", callback_data="all_users_stats")],
-        [InlineKeyboardButton(text="⚡ Проверить скорость", callback_data="check_speed")],
-        [InlineKeyboardButton(text="➕ Добавить команду", callback_data="add_command")],
-        [InlineKeyboardButton(text="📋 Список команд", callback_data="list_commands")],
-        [InlineKeyboardButton(text="❌ Удалить команду", callback_data="delete_command")],
-        [InlineKeyboardButton(text="📨 Сделать рассылку", callback_data="start_mailing")],
-        [InlineKeyboardButton(text="🔄 Обновить данные юзеров", callback_data="update_users_data")],
-        [InlineKeyboardButton(text="⚙️ Настройки", callback_data="admin_settings")],
-        [InlineKeyboardButton(text="🔙 Назад", callback_data="back_to_start")]
-    ])
-    text = f"⚙️ АДМИН-ПАНЕЛЬ\n\n👥 Всего: {total_users}\n🎯 Команд: {total_commands_all}\n📁 Скрытых: {len(hidden_commands)}"
-    await callback.message.answer(text, reply_markup=kb)
+    total_subs = len([ch for ch in get_all_channels() if not ch.get("no_check")])
+    text = f"⚙️ АДМИН-ПАНЕЛЬ\n\n👥 Всего: {total_users}\n🎯 Команд: {total_commands_all}\n📁 Скрытых: {len(hidden_commands)}\n📢 Подписок: {total_subs}"
+    await callback.message.answer(text, reply_markup=build_admin_panel_keyboard())
     await callback.answer()
+
+
+# ==================== ДОБАВЛЕНИЕ ПОДПИСОК ====================
+@dp.callback_query(F.data == "add_subscription")
+async def add_subscription_start(callback: types.CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id):
+        return await callback.answer("⛔ Доступ запрещен!", show_alert=True)
+    await callback.message.answer(
+        "📢 <b>Добавление подписки (Шаг 1/3)</b>\n\nВведите название канала или чата:\n\n❌ Отмена: /cancel",
+        parse_mode="HTML"
+    )
+    await state.set_state(AddSubscriptionStates.waiting_for_name)
+    await callback.answer()
+
+
+@dp.message(StateFilter(AddSubscriptionStates.waiting_for_name), F.text)
+async def add_subscription_name(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    name = message.text.strip()
+    if not name:
+        return await message.answer("⚠️ Название не может быть пустым. Введите ещё раз:")
+    await state.update_data(sub_name=name)
+    await state.set_state(AddSubscriptionStates.waiting_for_chat_id)
+    await message.answer(
+        "🆔 <b>Шаг 2/3:</b> Отправьте <b>ID канала</b> (например, <code>-1006066788883</code>) или <code>@username</code>.\n"
+        "Бот должен быть добавлен в канал администратором для проверки подписки.\n\n❌ Отмена: /cancel",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(StateFilter(AddSubscriptionStates.waiting_for_chat_id), F.text)
+async def add_subscription_chat_id(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw_id = message.text.strip()
+    norm_id = normalize_channel_id(raw_id)
+    if not norm_id:
+        return await message.answer("⚠️ Некорректный ID. Введите ID канала (например, <code>-1006066788883</code>) или <code>@username</code>:", parse_mode="HTML")
+    await state.update_data(sub_id=norm_id)
+    await state.set_state(AddSubscriptionStates.waiting_for_link)
+    await message.answer(
+        "🔗 <b>Шаг 3/3:</b> Отправьте ссылку на канал/чат (начинается с <code>https://t.me/</code>):\n\n❌ Отмена: /cancel",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(StateFilter(AddSubscriptionStates.waiting_for_link), F.text)
+async def add_subscription_link(message: types.Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    link = message.text.strip()
+    if not (link.startswith("https://t.me/") or link.startswith("http://t.me/")):
+        return await message.answer("⚠️ Ссылка должна начинаться с <code>https://t.me/</code>. Попробуйте ещё раз:", parse_mode="HTML")
+
+    data = await state.get_data()
+    new_channel = {
+        "id": data["sub_id"],
+        "link": link,
+        "name": data["sub_name"]
+    }
+    extra_channels.append(new_channel)
+    save_json(EXTRA_CHANNELS_FILE, extra_channels)
+    subscribed_cache.clear()
+
+    await message.answer(
+        f"✅ <b>Подписка добавлена!</b>\n\n"
+        f"📢 Название: {new_channel['name']}\n"
+        f"🆔 ID: <code>{new_channel['id']}</code>\n"
+        f"🔗 Ссылка: {new_channel['link']}",
+        reply_markup=build_admin_panel_keyboard(),
+        parse_mode="HTML"
+    )
+    await state.clear()
 
 
 # ==================== ПРОФИЛЬ ====================
@@ -865,7 +975,6 @@ async def post_get_text(message: types.Message, state: FSMContext):
 
 async def ask_button_text(message: types.Message, state: FSMContext):
     await state.set_state(PostStates.waiting_for_button_text)
-    # Инлайн-кнопки с копированием текста
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=preset, copy_text=CopyTextButton(text=preset))] for preset in POST_BUTTON_PRESETS
     ])
@@ -904,16 +1013,15 @@ async def post_get_button_text(message: types.Message, state: FSMContext):
         await message.answer(post_text, reply_markup=post_keyboard, parse_mode="HTML", disable_web_page_preview=True)
 
     await message.answer("Выбери действие:", reply_markup=preview_kb)
-    # ❗ state НЕ очищаем — данные нужны для publish_post
 
 
 @dp.callback_query(F.data.startswith("publish_menu_"))
 async def publish_menu(callback: types.CallbackQuery):
     command_name = callback.data.replace("publish_menu_", "", 1)
     kb = []
-    for idx, ch in enumerate(REQUIRED_CHANNELS):
+    for idx, ch in enumerate(get_all_channels()):
         if ch.get("no_check"):
-            continue  # ❗ канал 4 не показываем в публикации
+            continue
         kb.append([InlineKeyboardButton(text=f"📢 {ch['name']}", callback_data=f"publish_{idx}_{command_name}")])
     kb.append([InlineKeyboardButton(text="🔙 Назад", callback_data="admin_panel")])
     await callback.message.answer(f"📢 Куда опубликовать <code>{command_name}</code>?", reply_markup=InlineKeyboardMarkup(inline_keyboard=kb), parse_mode="HTML")
@@ -924,7 +1032,10 @@ async def publish_menu(callback: types.CallbackQuery):
 async def publish_post(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split("_", 2)
     idx, command_name = int(parts[1]), parts[2]
-    channel = REQUIRED_CHANNELS[idx]
+    all_ch = get_all_channels()
+    if idx < 0 or idx >= len(all_ch):
+        return await callback.answer("❌ Канал не найден", show_alert=True)
+    channel = all_ch[idx]
 
     data = await state.get_data()
     post_text = data.get('post_text', '')
@@ -932,7 +1043,7 @@ async def publish_post(callback: types.CallbackQuery, state: FSMContext):
     media_file_id = data.get('post_media_file_id')
     button_text = data.get('button_text', '🔗 Скрипт')
 
-    if not post_text:
+    if not post_text and command_name in hidden_commands:
         post_text = hidden_commands[command_name].get('text', '')
         media_type = hidden_commands[command_name].get('media_type')
         media_file_id = hidden_commands[command_name].get('media_file_id')
