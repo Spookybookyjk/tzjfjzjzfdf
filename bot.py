@@ -39,7 +39,6 @@ BASE_REQUIRED_CHANNELS = [
     {"id": -1003788328996, "link": "https://t.me/+GMHDq5Fij2M5MmFh", "name": "Spooky mod"},
     {"id": -1004356916182, "link": "https://t.me/+GIrw6Qj8tkZiMzhh", "name": "OUTLOW SCRIPTS"},
     {"id": -1006066788883, "link": "https://t.me/spookyelitenews", "name": "Spooky Elite News"},
-    {"id": -1005624602621, "link": "https://t.me/Spookyelitechat", "name": "Spooky Elite Chat"},
     # Рекламная редирект-ссылка — проверка подписки невозможна
 ]
 
