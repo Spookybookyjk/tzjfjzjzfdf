@@ -14,7 +14,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 logging.basicConfig(level=logging.INFO)
 
 # ============ КОНФИГ ============
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8878696401:AAHyukEbDhGhqCZNLvMMGhQUeu_pQ8D0NLQ")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
 
 def parse_admin_ids() -> list[int]:
@@ -222,39 +224,59 @@ def get_all_users_stats() -> list:
 
 
 # ==================== ПРОВЕРКА ПОДПИСКИ ====================
-async def is_user_subscribed(user_id: int, force_check: bool = False) -> bool:
+async def get_missing_channels(user_id: int, force_check: bool = False) -> list[dict]:
+    """
+    Возвращает список каналов, на которые пользователь НЕ подписан (или проверку не удалось выполнить).
+    Уже оформленные подписки в список не попадают и скрываются из кнопок.
+    """
     now = time.time()
-    if not force_check and user_id in subscribed_cache:
-        if now - subscribed_cache[user_id] < 900:
-            return True
+    cached = subscribed_cache.get(user_id)
+    if not force_check and cached and (now - cached["ts"] < 300):
+        return cached["missing"]
 
+    missing = []
     for channel in get_all_channels():
         if channel.get("no_check") or channel.get("id") is None:
             continue
         try:
             member = await bot.get_chat_member(chat_id=channel["id"], user_id=user_id)
-            if member.status in ['left', 'kicked']:
-                subscribed_cache.pop(user_id, None)
-                return False
+            if member.status in ("left", "kicked"):
+                missing.append(channel)
         except Exception as e:
-            logging.warning(f"Ошибка проверки подписки на канал {channel.get('name')} ({channel.get('id')}): {e}")
-            return False
+            logging.warning(
+                f"Не удалось проверить подписку user_id={user_id} на канал '{channel.get('name')}' (id={channel.get('id')}): {e}"
+            )
+            missing.append(channel)
 
-    subscribed_cache[user_id] = now
-    return True
+    subscribed_cache[user_id] = {"ts": now, "missing": missing}
+    return missing
 
 
-def get_subscription_keyboard(include_new_sub: bool = False):
-    """include_new_sub=True — добавляет рекламную кнопку (no_check)"""
+async def is_user_subscribed(user_id: int, force_check: bool = False) -> bool:
+    missing = await get_missing_channels(user_id=user_id, force_check=force_check)
+    return len(missing) == 0
+
+
+def get_subscription_keyboard(missing_channels: list[dict], include_new_sub: bool = False):
+    """Показывает кнопки только для каналов, на которые пользователь ещё не подписан."""
     keyboard = []
-    for channel in get_all_channels():
-        if channel.get("no_check"):
-            if not include_new_sub:
-                continue
-            icon = "🚀"
-        else:
-            icon = "📢"
-        keyboard.append([InlineKeyboardButton(text=f"{icon} {channel['name']}", url=channel["link"])])
+    seen_links = set()
+
+    for channel in missing_channels:
+        link = channel.get("link")
+        if not link or link in seen_links:
+            continue
+        seen_links.add(link)
+        keyboard.append([InlineKeyboardButton(text=f"📢 {channel['name']}", url=link)])
+
+    if include_new_sub:
+        for channel in get_all_channels():
+            if channel.get("no_check"):
+                link = channel.get("link")
+                if link and link not in seen_links:
+                    seen_links.add(link)
+                    keyboard.append([InlineKeyboardButton(text=f"🚀 {channel['name']}", url=link)])
+
     keyboard.append([InlineKeyboardButton(text="🔄 Проверить подписку", callback_data="check_sub")])
     return InlineKeyboardMarkup(inline_keyboard=keyboard)
 
@@ -390,8 +412,12 @@ async def cmd_start(message: types.Message, state: FSMContext):
                 await message.answer(f"📝 Создание поста: {real_cmd}\n\nШаг 1/2: Отправь <b>текст поста</b> (можно с медиа).\n\n❌ Отмена: /cancel", parse_mode="HTML")
             return
         elif command_name in hidden_commands:
-            if not await is_user_subscribed(user_id, force_check=True):
-                await message.answer("⚠️ Для активации скрипта подпишитесь на каналы:", reply_markup=get_subscription_keyboard(include_new_sub=False))
+            missing = await get_missing_channels(user_id, force_check=True)
+            if missing:
+                await message.answer(
+                    "⚠️ Для активации скрипта подпишитесь на оставшиеся каналы:",
+                    reply_markup=get_subscription_keyboard(missing, include_new_sub=False)
+                )
                 return
 
             bot_stats["commands_used"] += 1
@@ -410,20 +436,25 @@ async def cmd_start(message: types.Message, state: FSMContext):
             await send_command_response(message, hidden_commands[command_name])
             return
 
+    missing = await get_missing_channels(user_id, force_check=False)
+
     # === Показ новой рекламной подписки ВСЕМ, но только 1 раз ===
     user_data = users_stats.get(str(user_id), {})
     if not user_data.get("new_sub_shown", False) and any(ch.get("no_check") for ch in get_all_channels()):
         await message.answer(
             "🚀 <b>Новая подписка!</b>\n\nПодпишитесь на наш новый канал:",
-            reply_markup=get_subscription_keyboard(include_new_sub=True),
+            reply_markup=get_subscription_keyboard(missing, include_new_sub=True),
             parse_mode="HTML"
         )
         users_stats[str(user_id)]["new_sub_shown"] = True
         save_json(USERS_FILE, users_stats)
         return
 
-    if not await is_user_subscribed(user_id):
-        await message.answer("⚠️ Подпишитесь на каналы:", reply_markup=get_subscription_keyboard(include_new_sub=False))
+    if missing:
+        await message.answer(
+            "⚠️ Подпишитесь на оставшиеся каналы:",
+            reply_markup=get_subscription_keyboard(missing, include_new_sub=False)
+        )
         return
 
     user_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -565,8 +596,12 @@ async def add_subscription_link(message: types.Message, state: FSMContext):
 # ==================== ПРОФИЛЬ ====================
 @dp.callback_query(F.data == "my_profile")
 async def my_profile(callback: types.CallbackQuery):
-    if not await is_user_subscribed(callback.from_user.id, force_check=True):
-        await callback.message.answer("⚠️ Вы отписались от каналов! Подпишитесь снова:", reply_markup=get_subscription_keyboard(include_new_sub=False))
+    missing = await get_missing_channels(callback.from_user.id, force_check=True)
+    if missing:
+        await callback.message.answer(
+            "⚠️ Вы отписались от каналов! Подпишитесь на оставшиеся:",
+            reply_markup=get_subscription_keyboard(missing, include_new_sub=False)
+        )
         return await callback.answer()
 
     user_id = callback.from_user.id
@@ -600,14 +635,19 @@ async def my_profile(callback: types.CallbackQuery):
 # ==================== ПРОВЕРКА ПОДПИСКИ ====================
 @dp.callback_query(F.data == "check_sub")
 async def check_subscription_callback(callback: types.CallbackQuery, state: FSMContext):
-    if await is_user_subscribed(callback.from_user.id, force_check=True):
+    missing = await get_missing_channels(callback.from_user.id, force_check=True)
+    if not missing:
         await callback.answer("✅ Подписка подтверждена!", show_alert=True)
         if str(callback.from_user.id) in users_stats:
             users_stats[str(callback.from_user.id)]["new_sub_shown"] = True
             save_json(USERS_FILE, users_stats)
         await cmd_start(callback.message, state)
     else:
-        await callback.message.answer("❌ Вы ещё не подписались на все каналы!", reply_markup=get_subscription_keyboard(include_new_sub=False))
+        await callback.message.answer(
+            "❌ Вы ещё не подписались на все каналы! Осталось подписаться на:",
+            reply_markup=get_subscription_keyboard(missing, include_new_sub=False)
+        )
+        await callback.answer()
 
 
 @dp.callback_query(F.data == "back_to_start")
